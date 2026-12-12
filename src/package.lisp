@@ -41,6 +41,7 @@
    #:lsp-client-root #:lsp-client-configuration #:lsp-client-capabilities
    #:lsp-client-documents #:lsp-client-lock
    #:lsp-client-sync #:lsp-client-resync #:lsp-client-diagnostics
+   #:lsp-client-document-snapshot #:lsp-client-session-snapshot #:lsp-client-snapshot-current-p
    #:lsp-document #:lsp-document-path #:lsp-document-text #:lsp-document-version
    #:lsp-document-push-report #:lsp-document-pull-report #:lsp-document-diagnostics
    #:lsp-diagnostic-report #:lsp-diagnostic-report-items
@@ -49,8 +50,10 @@
    #:lsp-manager #:lsp-manager-client-name #:lsp-manager-client-version
    #:lsp-manager-client #:lsp-manager-close #:lsp-manager-clients
    #:lsp-manager-configurations #:lsp-manager-loaded-p #:lsp-manager-lock
+   #:lsp-manager-configurations-load #:lsp-manager-status
+   #:lsp-no-matching-server #:lsp-no-matching-server-path
    #:*lsp-maximum-root-depth* #:lsp-project-root
-   #:lsp-path-uri #:lsp-position
+   #:lsp-path-uri #:lsp-file-uri-components #:lsp-position
    #:*lsp-configuration-version* #:*lsp-configuration-maximum-bytes*
    #:*lsp-configuration-maximum-servers* #:*lsp-configuration-maximum-timeout-seconds*
    #:*lsp-configuration-maximum-string-characters*
@@ -60,10 +63,12 @@
    #:lsp-configuration-error-cause #:lsp-read-configurations
    #:lsp-text-position
    #:*lsp-query-operations* #:*lsp-maximum-symbol-query-characters*
+   #:lsp-query-input-kind
    #:lsp-client-supports-p #:lsp-client-query
    #:lsp-protocol-error #:lsp-protocol-error-field
    #:lsp-unsupported #:lsp-unsupported-operation
    #:lsp-normalize-workspace-edit #:lsp-materialize-workspace-plan
+   #:lsp-workspace-plan-append
    #:*lsp-maximum-workspace-operations* #:*lsp-maximum-workspace-edits*
    #:lsp-client-prepare-rename #:lsp-client-rename
    #:lsp-client-code-actions #:lsp-client-resolve-code-action
