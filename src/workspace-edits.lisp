@@ -58,35 +58,47 @@
       (lsp-edit--invalid "uri" "Expected an absolute document URI.")))
   value)
 
-(-> lsp-edit--position-offset (string t) integer)
-(defun lsp-edit--position-offset (text position)
-  "Validate a UTF-16 POSITION and return its character offset in TEXT."
+(-> lsp-edit--coordinates (t) (values integer integer))
+(defun lsp-edit--coordinates (position)
+  "Validate POSITION and return its line and UTF-16 column."
   (lsp-edit--object position "position")
-  (let ((line           (json-get position "line"))
-        (column         (json-get position "character"))
-        (current-line   0)
-        (current-column 0)
-        (index          0))
+  (let ((line   (json-get position "line"))
+        (column (json-get position "character")))
     (unless (and (typep line '(integer 0 2147483647))
                  (typep column '(integer 0 2147483647)))
       (lsp-edit--invalid "position" "Positions need protocol unsigned-integer coordinates."))
-    (loop
-      (when (and (= current-line line) (= current-column column))
-        (return-from lsp-edit--position-offset index))
-      (when (>= index (length text)) (return))
-      (let ((character (char text index)))
-        (cond
-          ((or (char= character #\Return) (char= character #\Newline))
-           (when (= current-line line) (return))
-           (when (and (char= character #\Return) (< (1+ index) (length text))
-                      (char= (char text (1+ index)) #\Newline))
-             (incf index))
-           (incf current-line)
-           (setf current-column 0))
-          (t
-           (incf current-column (if (> (char-code character) #xffff) 2 1)))))
-      (incf index))
-    (lsp-edit--invalid "position" "Position lies outside the snapshot or splits a surrogate pair.")))
+    (values line column)))
+
+(-> lsp-edit--offset-reader (string) function)
+(defun lsp-edit--offset-reader (text)
+  "Return a forward cursor converting ordered line and UTF-16 column pairs to offsets."
+  (let ((current-line   0)
+        (current-column 0)
+        (index          0))
+    (lambda (line column)
+      (loop
+        (when (and (= current-line line) (= current-column column)) (return index))
+        (when (or (>= index (length text))
+                  (and (= current-line line) (> current-column column)))
+          (lsp-edit--invalid "position" "Position lies outside the snapshot or splits a surrogate pair."))
+        (let ((character (char text index)))
+          (cond
+            ((or (char= character #\Return) (char= character #\Newline))
+             (when (= current-line line)
+               (lsp-edit--invalid "position" "Position lies beyond the end of the line."))
+             (when (and (char= character #\Return) (< (1+ index) (length text))
+                        (char= (char text (1+ index)) #\Newline))
+               (incf index))
+             (incf current-line)
+             (setf current-column 0))
+            (t
+             (incf current-column (if (> (char-code character) #xffff) 2 1)))))
+        (incf index)))))
+
+(-> lsp-edit--position-offset (string t) integer)
+(defun lsp-edit--position-offset (text position)
+  "Validate a UTF-16 POSITION and return its character offset in TEXT."
+  (multiple-value-call (lsp-edit--offset-reader text) (lsp-edit--coordinates position)))
 
 (-> lsp-edit--range (string t) (values integer integer))
 (defun lsp-edit--range (text range)
@@ -129,6 +141,31 @@
      annotations)
     annotations))
 
+(-> lsp-edit--resolve-offsets (string vector) list)
+(defun lsp-edit--resolve-offsets (text edits)
+  "Fill offsets in fresh EDITS in one scan of TEXT and return their intervals."
+  (let ((read-offset (lsp-edit--offset-reader text))
+        (endpoints   nil))
+    (flet ((record-endpoint (position edit field)
+             (multiple-value-bind (line column) (lsp-edit--coordinates position)
+               (push (list line column edit field) endpoints)))
+
+           (earlier-p (left right)
+             (or (< (first left) (first right))
+                 (and (= (first left) (first right)) (< (second left) (second right))))))
+      (loop for edit across edits
+            for range = (json-get edit "range")
+            do (record-endpoint (json-get range "start") edit "startOffset")
+               (record-endpoint (json-get range "end") edit "endOffset"))
+      (dolist (endpoint (sort endpoints #'earlier-p))
+        (destructuring-bind (line column edit field) endpoint
+          (setf (gethash field edit) (funcall read-offset line column)))))
+    (loop for edit across edits
+          for start = (json-get edit "startOffset")
+          for end = (json-get edit "endOffset")
+          when (> start end) do (lsp-edit--invalid "range" "Edit range is reversed.")
+          collect (cons start end))))
+
 (-> lsp-edit--text-operation (t t t &key (:snapshot (option function))
                                       (:annotations json-object)) json-object)
 (defun lsp-edit--text-operation (uri version edits &key snapshot annotations)
@@ -148,21 +185,18 @@
       (lsp-edit--invalid "snapshotVersion" "Snapshot version must be a protocol integer or null."))
     (when (and version (not (eql version current-version)))
       (lsp-edit--invalid "version" "Workspace edit document version is stale or unknown."))
-    (let* ((intervals nil)
-           (normalized
+    (let* ((normalized
             (map 'vector
                  (lambda (edit)
                    (lsp-edit--object edit "textEdit")
                    (unless (stringp (json-get edit "newText"))
                      (lsp-edit--invalid "newText" "Replacement text must be a string."))
-                   (let ((range (json-get edit "range")))
-                     (multiple-value-bind (start end) (lsp-edit--range text range)
-                       (push (cons start end) intervals)
-                       (lsp-edit--annotation
-                        edit annotations
-                        (json-object "range" range "startOffset" start "endOffset" end
-                                     "newText" (json-get edit "newText"))))))
-                 edits)))
+                   (let ((range (lsp-edit--object (json-get edit "range") "range")))
+                     (lsp-edit--annotation
+                      edit annotations
+                      (json-object "range" range "newText" (json-get edit "newText")))))
+                 edits))
+           (intervals (lsp-edit--resolve-offsets text normalized)))
       ;; Equal-position insertions are ordered by their original array order.
       (let ((previous-end -1))
         (dolist (interval (stable-sort intervals
