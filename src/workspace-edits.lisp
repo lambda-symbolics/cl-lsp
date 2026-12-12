@@ -285,12 +285,23 @@ EDIT yields an empty proposal. Only UTF-16 is negotiated."
             (setf cursor end)))
       (write-string text output :start cursor))))
 
+(-> lsp-edit--directory-prefix (string) string)
+(defun lsp-edit--directory-prefix (root)
+  "Return the URI prefix for descendants of ROOT, including the separator."
+  (if (uiop:string-suffix-p root "/") root (concatenate 'string root "/")))
+
 (-> lsp-edit--uri-below-p (string string) boolean)
 (defun lsp-edit--uri-below-p (uri root)
   "Return true if URI names ROOT or a descendant URI."
-  (or (equal uri root)
-      (uiop:string-prefix-p (if (uiop:string-suffix-p root "/") root
-                                (concatenate 'string root "/")) uri)))
+  (or (equal uri root) (uiop:string-prefix-p (lsp-edit--directory-prefix root) uri)))
+
+(-> lsp-edit--source-uri (string string string) string)
+(defun lsp-edit--source-uri (uri old new)
+  "Map NEW or its descendant URI back to the corresponding location at OLD."
+  (if (equal uri new)
+      old
+      (concatenate 'string (lsp-edit--directory-prefix old)
+                   (subseq uri (length (lsp-edit--directory-prefix new))))))
 
 (-> lsp-edit--virtual-document (string list function) (values t t t t))
 (defun lsp-edit--virtual-document (uri history snapshot)
@@ -335,8 +346,7 @@ EDIT yields an empty proposal. Only UTF-16 is negotiated."
                       (and ignore (not overwrite) (not (eq (target-kind) ':missing))))
                   (lsp-edit--virtual-document uri older snapshot))
                  (at-target
-                  (lsp-edit--virtual-document
-                   (concatenate 'string old (subseq uri (length new))) older snapshot))
+                  (lsp-edit--virtual-document (lsp-edit--source-uri uri old new) older snapshot))
                  (t
                   (values nil nil ':missing))))))
           (t
