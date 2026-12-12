@@ -321,24 +321,24 @@ EDIT yields an empty proposal. Only UTF-16 is negotiated."
           ((and (equal kind "delete") (lsp-edit--uri-below-p uri (json-get operation "uri")))
            (values nil nil ':missing))
           ((equal kind "rename")
-           (let ((old (json-get operation "oldUri"))
-                 (new (json-get operation "newUri")))
-             (multiple-value-bind (target target-version target-kind target-origin)
-                 (if (and ignore (not overwrite))
-                     (lsp-edit--virtual-document new older snapshot)
-                     (values nil nil ':missing))
+           (let* ((old       (json-get operation "oldUri"))
+                  (new       (json-get operation "newUri"))
+                  (at-target (lsp-edit--uri-below-p uri new)))
+             ;; Each private history entry has a fixed prefix. Resolve its
+             ;; conditional target against that prefix at most once.
+             (flet ((target-kind ()
+                      (or (gethash "targetKind" operation)
+                          (setf (gethash "targetKind" operation)
+                                (nth-value 2 (lsp-edit--virtual-document new older snapshot))))))
                (cond
-                 ((and ignore (not overwrite) (not (eq target-kind ':missing)))
-                  (if (equal uri new)
-                      (values target target-version target-kind target-origin)
-                      (lsp-edit--virtual-document uri older snapshot)))
-                 ((lsp-edit--uri-below-p uri new)
+                 ((or (not (or at-target (lsp-edit--uri-below-p uri old)))
+                      (and ignore (not overwrite) (not (eq (target-kind) ':missing))))
+                  (lsp-edit--virtual-document uri older snapshot))
+                 (at-target
                   (lsp-edit--virtual-document
                    (concatenate 'string old (subseq uri (length new))) older snapshot))
-                 ((lsp-edit--uri-below-p uri old)
-                  (values nil nil ':missing))
                  (t
-                  (lsp-edit--virtual-document uri older snapshot))))))
+                  (values nil nil ':missing))))))
           (t
            (lsp-edit--virtual-document uri older snapshot))))))
 
@@ -428,6 +428,7 @@ validates them against the supplied snapshots before returning any effects."
                                 (new         (json-get operation "newUri"))
                                 (source-kind (nth-value 2 (current-document old)))
                                 (target-kind (nth-value 2 (current-document new))))
+                           (setf (gethash "targetKind" operation) target-kind)
                            (when (eq source-kind ':missing)
                              (lsp-edit--invalid "rename" "Rename source does not exist."))
                            (when (equal old new) (return-from advance nil))
