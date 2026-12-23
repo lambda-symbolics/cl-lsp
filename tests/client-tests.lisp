@@ -8,7 +8,13 @@
   (make-instance 'lsp-server-configuration :name name :command command
                  :arguments nil :extensions '(".txt") :language-id "text"
                  :root-markers nil :initialization-options (json-object)
-                 :settings (json-object) :timeout-seconds 1 :disabled-p nil))
+                 :settings (json-object) :disabled-p nil))
+
+(-> lsp-client-tests--transport () lsp-transport)
+(defun lsp-client-tests--transport ()
+  "Build transport state for tests that replace its wire operations."
+  (make-instance 'lsp-transport :process nil :input nil :output nil :error-output nil
+                                :request-handler nil :notification-handler nil))
 
 (-> lsp-client-tests--client (pathname &key (:capabilities (option json-object)) (:transport t))
     lsp-client)
@@ -64,14 +70,14 @@
 (defun test-lsp-client-handshake-callbacks ()
   "Test initialize negotiation and initialized notifications."
   (with-test-directory (configuration)
-   (let ((requests nil) (notifications nil) (identity nil) (transport (list :live t)))
+   (let ((requests nil) (notifications nil) (identity nil) (transport (lsp-client-tests--transport)))
      (lsp-client-tests--with-replacements
       (list
        (list 'lsp-transport-open
              (lambda (&rest arguments) (declare (ignore arguments)) transport))
        (list 'lsp-transport-request
-             (lambda (ignored method params &key timeout)
-                (declare (ignore ignored timeout))
+             (lambda (ignored method params)
+                (declare (ignore ignored))
                 (setf identity (json-get params "clientInfo"))
                (push method requests)
                (json-object "capabilities"
@@ -83,7 +89,7 @@
        (list 'lsp-transport-close
              (lambda (ignored)
                (declare (ignore ignored))
-               (setf (getf transport :live) nil))))
+               (setf (lsp-transport-live-p transport) nil))))
       (let ((client
              (lsp-client-start (lsp-client-tests--configuration)
                                configuration :client-name "Fixture" :client-version "2.3")))
@@ -109,7 +115,7 @@
    (let* ((path (lsp-client-tests--write configuration "a.txt" "hello"))
           (sent nil)
           (client
-           (lsp-client-tests--client configuration :transport (list :live t))))
+            (lsp-client-tests--client configuration :transport (lsp-client-tests--transport))))
      (setf (lsp-client-capabilities client)
            (json-object "textDocumentSync"
                         (json-object "change" 2 "openClose" t)))
@@ -138,7 +144,7 @@
   (with-test-directory (configuration)
    (let* ((path (lsp-client-tests--write configuration "a.txt" "x"))
           (client
-           (lsp-client-tests--client configuration :transport (list :live t))))
+            (lsp-client-tests--client configuration :transport (lsp-client-tests--transport))))
      (lsp-client-sync client path)
      (let ((document
             (gethash (lsp-path-uri path) (lsp-client-documents client))))
@@ -168,7 +174,7 @@
   (with-test-directory (configuration)
    (let* ((path (lsp-client-tests--write configuration "large.txt" "12345"))
           (client
-           (lsp-client-tests--client configuration :transport (list :live t))))
+            (lsp-client-tests--client configuration :transport (lsp-client-tests--transport))))
      (let ((*lsp-maximum-document-bytes* 4))
        (lsp-client-tests--assert
         (handler-case (progn (lsp-client-sync client path) nil)
@@ -185,7 +191,7 @@
    (let* ((path     (lsp-client-tests--write configuration "a.txt" "x"))
           (requests 0)
           (client
-           (lsp-client-tests--client configuration :transport (list :live t))))
+            (lsp-client-tests--client configuration :transport (lsp-client-tests--transport))))
      (lsp-client-sync client path)
      (let ((document
             (gethash (lsp-path-uri path) (lsp-client-documents client))))
@@ -226,17 +232,16 @@
           (manager              (make-instance 'lsp-manager :client-name "Pool" :client-version "4.5")))
      (lsp-client-tests--with-replacements
       (list
-       (list 'lsp-client-start
-              (lambda (config directory &key client-name client-version)
-                (declare (ignore config directory))
-                (tests--assert (and (string= "Pool" client-name)
-                                    (string= "4.5" client-version))
-                               "manager forwards client identity on every start")
-               (incf starts)
-               (lsp-client-tests--client root :transport
-                (make-instance 'lsp-transport :process nil :input nil :output
-                               nil :error-output nil :request-handler nil
-                               :notification-handler nil))))
+        (list 'lsp-client--open
+              (lambda (client)
+                (setf (lsp-client-transport client) (lsp-client-tests--transport))))
+        (list 'lsp-client--initialize
+              (lambda (client)
+                (tests--assert (and (string= "Pool" (lsp-client-name client))
+                                    (string= "4.5" (lsp-client-version client)))
+                  "manager forwards client identity on every start")
+                (incf starts)
+                client))
        (list 'lsp-client-close
              (lambda (client &key detach-p)
                (declare (ignore detach-p))
@@ -331,4 +336,71 @@
            (and (zerop (length (json-get report "items")))
                 (string= "pending" (json-get report "state")))
            "an edit invalidates both reports and rejects stale replacements"))))))
+  nil)
+
+(-> lsp-client-tests--blocking-server (string list) lsp-server-configuration)
+(defun lsp-client-tests--blocking-server (name body)
+  "Return a real SBCL stdio server configuration for the cancellation cases."
+  (make-instance 'lsp-server-configuration :name name
+                 :command                        (namestring sb-ext:*runtime-pathname*)
+                 :arguments                      (lsp-transport-tests--arguments body)
+                 :extensions '(".txt") :language-id "text" :root-markers nil
+                 :initialization-options (json-object) :settings (json-object) :disabled-p nil))
+
+(-> test-lsp-manager-cancellation () null)
+(defun test-lsp-manager-cancellation ()
+  "Test manager close during both initialize and a document query over real pipes."
+  (dolist (active-p '(nil t))
+    (with-test-directory (root)
+      (let* ((manager   (make-instance 'lsp-manager))
+             (path      (tests--write-text (merge-pathnames "fixture.txt" root) "x"))
+             (blocked   (merge-pathnames "blocked" root))
+             (first-server
+               (lsp-client-tests--blocking-server
+                "first"
+                `((assert (search "initialize" (read-frame)))
+                  ,@(when active-p
+                      '((write-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"documentSymbolProvider\":true}}}")
+                        (assert (search "initialized" (read-frame)))
+                        (assert (search "workspace/didChangeConfiguration" (read-frame)))
+                        (assert (search "textDocument/documentSymbol" (read-frame)))))
+                  (with-open-file (stream "blocked" :direction :output) (write-line "ready" stream))
+                  (sleep 60))))
+             (second-server
+               (lsp-client-tests--blocking-server "second" '((sleep 60))))
+             (operation nil)
+             (closer    nil))
+        (lsp-manager-configurations-load manager (lambda () (list first-server second-server)))
+        (unwind-protect
+             (progn
+               (setf operation
+                     (make-thread
+                      (lambda ()
+                        (handler-case
+                            (lsp-manager-map-file
+                             manager path (lambda (client document)
+                                            (lsp-client-query client "document-symbols" document)))
+                          (error (condition) condition)))))
+               (sb-sys:with-deadline (:seconds 10)
+                 (loop until (probe-file blocked) do (sleep 0.01)))
+               (let* ((transport
+                        (with-recursive-lock-held ((lsp-manager-lock manager))
+                          (lsp-client-transport
+                           (first (alexandria:hash-table-values (lsp-manager-clients manager))))))
+                      (process (lsp-transport-process transport))
+                      (threads (copy-list (lsp-transport-threads transport))))
+                 (setf closer (make-thread (lambda () (lsp-manager-close manager) t)))
+                 (tests--assert (sb-thread:join-thread closer :timeout 10 :default nil)
+                   "manager close does not wait for the in-flight operation")
+                 (tests--assert
+                  (typep (sb-thread:join-thread operation :timeout 10 :default nil) 'lsp-cancelled)
+                  "the invalidated operation signals cancellation without contacting the second server")
+                 (tests--assert (typep (lsp-transport-failure transport) 'lsp-cancelled)
+                   "manager close cancels the real blocked transport")
+                 (lsp-transport-tests--assert-closed transport process threads)))
+          (when (and operation (thread-alive-p operation))
+            (destroy-thread operation)
+            (sb-thread:join-thread operation :default nil))
+          (when closer (sb-thread:join-thread closer :timeout 10 :default nil))
+          (lsp-manager-close manager)))))
   nil)

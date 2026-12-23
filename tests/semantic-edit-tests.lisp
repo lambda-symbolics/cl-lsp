@@ -41,9 +41,8 @@
          (command    (json-object "title" "Build" "command" "fixture.build" "arguments" (vector 1))))
     (tests--call-with-replacements
      (list (list 'lsp-transport-request
-                 (lambda (transport method params &key timeout)
+                 (lambda (transport method params)
                    (declare (ignore transport))
-                   (tests--assert (= timeout 1) "semantic operations use configured request deadline")
                    (push (cons method params) calls)
                    reply)))
      (lambda ()
@@ -216,7 +215,7 @@
                                                                   (with-standard-io-syntax
                                                                     (let ((*package* (find-package '#:cl-lsp)))
                                                                       (prin1-to-string (semantic-tests--server-form)))))
-                            :extensions '(".txt") :language-id "text" :timeout-seconds 5))
+                            :extensions '(".txt") :language-id "text"))
            (client   (lsp-client-start configuration root))
            (document (semantic-tests--document client))
            (position (json-object "line" 0 "character" 1))
@@ -259,8 +258,8 @@
          (sent         nil))
     (tests--call-with-replacements
      (list (list 'lsp-transport-request
-                 (lambda (transport method params &key timeout)
-                   (declare (ignore transport method timeout))
+                 (lambda (transport method params)
+                   (declare (ignore transport method))
                    (setf sent params)
                    nil)))
      (lambda ()

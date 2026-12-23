@@ -17,8 +17,7 @@
       (tests--write-text pathname "(:version 1 :servers
   ((:name \"lisp\" :command \"lisp-ls\" :arguments (\"--stdio\" \"\")
     :extensions (\".lisp\" \".asd\") :language-id \"lisp\" :root-markers (\".git\")
-    :initialization-options \"{\\\"a\\\": 1}\" :settings \"{\\\"b\\\": {\\\"c\\\": true}}\"
-    :timeout-seconds 5)
+    :initialization-options \"{\\\"a\\\": 1}\" :settings \"{\\\"b\\\": {\\\"c\\\": true}}\")
    (:name \"text\" :command \"text-ls\" :extensions (\".txt\") :language-id \"text\"
     :disabled-p t)))")
       (destructuring-bind (lisp text) (lsp-read-configurations pathname)
@@ -26,15 +25,13 @@
                             (equal (lsp-server-configuration-arguments lisp) '("--stdio" ""))
                             (equal (lsp-server-configuration-extensions lisp) '(".lisp" ".asd"))
                             (equal (lsp-server-configuration-root-markers lisp) '(".git"))
-                            (= (lsp-server-configuration-timeout-seconds lisp) 5)
                             (not (lsp-server-configuration-disabled-p lisp)))
                        "a server definition reads into its configuration")
         (tests--assert (and (eql (json-get (lsp-server-configuration-initialization-options lisp) "a")
                                  1)
                             (hash-table-p (json-get (lsp-server-configuration-settings lisp) "b")))
                        "JSON options and settings are decoded")
-        (tests--assert (and (= (lsp-server-configuration-timeout-seconds text) 30)
-                            (lsp-server-configuration-disabled-p text)
+        (tests--assert (and (lsp-server-configuration-disabled-p text)
                             (null (lsp-server-configuration-initialization-options text))
                             (zerop (hash-table-count (lsp-server-configuration-settings text))))
                        "optional fields take their defaults"))
@@ -45,7 +42,6 @@
               ("(:version 1 :servers ((:name \"a\" :command \"b\" :language-id \"c\")))" :extensions)
               ("(:version 1 :servers ((:name \"a\" :command \"\" :extensions (\".a\") :language-id \"c\")))" :command)
               ("(:version 1 :servers ((:name \"a\" :command \"b\" :extensions (\".a\") :language-id \"c\" :root-markers (\"../x\"))))" :root-markers)
-              ("(:version 1 :servers ((:name \"a\" :command \"b\" :extensions (\".a\") :language-id \"c\" :timeout-seconds 0)))" :timeout-seconds)
               ("(:version 1 :servers ((:name \"a\" :command \"b\" :extensions (\".a\") :language-id \"c\" :settings \"[1]\")))" :settings)
               ("(:version 1 :servers ((:name \"a\" :command \"b\" :extensions (\".a\") :language-id \"c\" :disabled-p 1)))" :disabled-p)
               ("(:version 1 :servers ((:name \"a\" :command \"b\" :extensions (\".a\") :language-id \"c\") (:name \"a\" :command \"b\" :extensions (\".a\") :language-id \"c\")))" :name)
@@ -100,19 +96,18 @@
            (requests nil))
       (lsp-client-tests--with-replacements
        (list (list 'lsp-transport-request
-                   (lambda (transport method params &key timeout)
+                   (lambda (transport method params)
                      (declare (ignore transport))
-                     (push (list method params timeout) requests)
+                     (push (list method params) requests)
                      :answer)))
        (tests--assert (eq :answer (lsp-client-query client "references" document
                                                     :position (json-object "line" 0 "character" 1)))
                       "an advertised query reaches the server")
-       (destructuring-bind (method params timeout) (first requests)
+       (destructuring-bind (method params) (first requests)
          (tests--assert (and (string= method "textDocument/references")
                              (eq (json-get (json-get params "context") "includeDeclaration") t)
-                             (json-get params "position")
-                             (= timeout 1))
-                        "references carry the declaration context, position and timeout"))
+                             (json-get params "position"))
+                        "references carry the declaration context and position"))
        (lsp-client-query client "workspace-symbols" document :query "main")
        (tests--assert (equal (json-get (second (first requests)) "query") "main")
                       "workspace symbols send their query")
@@ -150,9 +145,9 @@
                             '("good"))
                      "only enabled servers handling the extension are selected")
       (lsp-client-tests--with-replacements
-       (list (list 'lsp-manager-client
-                   (lambda (manager configuration root)
-                     (declare (ignore manager))
+        (list (list 'lsp-manager--client
+                    (lambda (manager configuration root &key generation)
+                      (declare (ignore manager generation))
                      (if (eq configuration bad)
                          (error 'lsp-error :message "server failed to start")
                          (lsp-client-tests--client root))))

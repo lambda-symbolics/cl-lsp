@@ -11,9 +11,6 @@
 (defparameter *lsp-configuration-maximum-servers* 32
   "The most server definitions one configuration may hold.")
 
-(defparameter *lsp-configuration-maximum-timeout-seconds* 120
-  "The largest startup and request timeout a server may configure.")
-
 (defparameter *lsp-configuration-maximum-string-characters* 8192
   "The longest string a configuration field may hold.")
 
@@ -22,7 +19,7 @@
 
 (defparameter *lsp-configuration-server-keys*
   '(:name :command :arguments :extensions :language-id :root-markers
-    :initialization-options :settings :timeout-seconds :disabled-p)
+    :initialization-options :settings :disabled-p)
   "The keys one server definition may use.")
 
 (define-condition lsp-configuration-error (lsp-error)
@@ -44,7 +41,7 @@
 The file holds one form, (:VERSION 1 :SERVERS (SERVER ...)), where each SERVER is
 a property list of :NAME, :COMMAND, :LANGUAGE-ID and :EXTENSIONS, and optionally
 :ARGUMENTS, :ROOT-MARKERS, :INITIALIZATION-OPTIONS and :SETTINGS (JSON object
-text), :TIMEOUT-SECONDS and :DISABLED-P. The file is read through a closed
+text), and :DISABLED-P. The file is read through a closed
 grammar with no evaluation and every bound above. Return the servers as
 LSP-SERVER-CONFIGURATION objects in file order; signal LSP-CONFIGURATION-ERROR
 for anything else."
@@ -164,9 +161,6 @@ for anything else."
          (arguments    (lsp-configuration--property form :arguments pathname))
          (extensions   (lsp-configuration--property form :extensions pathname))
          (root-markers (lsp-configuration--property form :root-markers pathname))
-         (timeout      (multiple-value-bind (indicator value)
-                           (get-properties form '(:timeout-seconds))
-                         (if indicator value 30)))
          (disabled-p   (lsp-configuration--property form :disabled-p pathname)))
     (flet ((fail (message field)
              (lsp-configuration--fail message :pathname    pathname
@@ -190,27 +184,21 @@ for anything else."
                                           marker))))
                      root-markers)
         (fail "LSP :ROOT-MARKERS must be literal filenames." :root-markers))
-      (unless (and (integerp timeout)
-                   (<= 1 timeout *lsp-configuration-maximum-timeout-seconds*))
-        (fail (format nil "LSP :TIMEOUT-SECONDS must be an integer from 1 through ~D."
-                      *lsp-configuration-maximum-timeout-seconds*)
-              :timeout-seconds))
       (unless (member disabled-p '(nil t))
         (fail "LSP :DISABLED-P must be exactly T or NIL." :disabled-p))
       (make-instance 'lsp-server-configuration
-                     :name            (copy-seq name)
-                     :command         (copy-seq command)
-                     :arguments       (mapcar #'copy-seq arguments)
-                     :extensions      (mapcar #'copy-seq extensions)
-                     :language-id     (copy-seq language-id)
-                     :root-markers    (mapcar #'copy-seq root-markers)
+                     :name         (copy-seq name)
+                     :command      (copy-seq command)
+                     :arguments    (mapcar #'copy-seq arguments)
+                     :extensions   (mapcar #'copy-seq extensions)
+                     :language-id  (copy-seq language-id)
+                     :root-markers (mapcar #'copy-seq root-markers)
                      :initialization-options
                      (lsp-configuration--json-object
                       (lsp-configuration--property form :initialization-options pathname)
                       pathname :server-name name :field :initialization-options)
-                     :settings        (or (lsp-configuration--json-object
-                                           (lsp-configuration--property form :settings pathname)
-                                           pathname :server-name name :field :settings)
-                                          (json-object))
-                     :timeout-seconds timeout
-                     :disabled-p      disabled-p))))
+                     :settings     (or (lsp-configuration--json-object
+                                        (lsp-configuration--property form :settings pathname)
+                                        pathname :server-name name :field :settings)
+                                       (json-object))
+                     :disabled-p   disabled-p))))

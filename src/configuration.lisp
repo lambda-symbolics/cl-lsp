@@ -18,9 +18,6 @@
                            :documentation "Decoded initializationOptions object, or JSON null.")
    (settings :initarg :settings :initform (json-object) :reader lsp-server-configuration-settings :type hash-table
              :documentation "Decoded workspace configuration object.")
-   (timeout-seconds :initarg :timeout-seconds :initform 30
-                    :reader lsp-server-configuration-timeout-seconds :type integer
-                    :documentation "Startup and request deadline in seconds.")
    (disabled-p :initarg :disabled-p :initform nil :reader lsp-server-configuration-disabled-p :type boolean
                :documentation "Whether this entry is excluded from automatic selection."))
   (:documentation "One strict declarative LSP server configuration."))

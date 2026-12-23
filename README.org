@@ -32,8 +32,7 @@ objects; construct them with =json-object=.
                               :command "clangd"
                               :arguments '("--background-index")
                               :extensions '(".c" ".h" ".cpp")
-                              :language-id "cpp"
-                              :timeout-seconds 10))
+                              :language-id "cpp"))
        (client (cl-lsp:lsp-client-start server root
                                        :client-name "My editor"
                                        :client-version "1.0")))
@@ -44,8 +43,7 @@ objects; construct them with =json-object=.
                       (cl-lsp:lsp-client-transport client) "textDocument/hover"
                       (cl-lsp:json-object
                        "textDocument" (cl-lsp:json-object "uri" (cl-lsp:lsp-path-uri path))
-                       "position" (cl-lsp:json-object "line" 0 "character" 0))
-                      :timeout 10)))
+                       "position" (cl-lsp:json-object "line" 0 "character" 0)))))
          (values hover (cl-lsp:lsp-client-diagnostics client document :wait-seconds 1)))
     (cl-lsp:lsp-client-close client)))
 #+end_src
@@ -63,6 +61,8 @@ notifications according to the server's advertised synchronization mode.
 Each report records its =state=, =versioned= flag, =truncated= flag, and =items=.
 Push reports may be pending, received, or unversioned; an empty received report
 is distinct from a pending report. Explicitly stale versions are discarded.
+Set =:wait-seconds= to control how long to sample push reports after the pull
+request. A snapshot does not discard reports that arrive later.
 
 * Configuration files and queries
 
@@ -73,7 +73,7 @@ closed, byte-bounded grammar with no evaluation:
 (:version 1
  :servers ((:name "clangd" :command "clangd" :arguments ("--background-index")
             :extensions (".c" ".h") :language-id "cpp" :root-markers ("compile_commands.json")
-            :settings "{\"clangd\": {}}" :timeout-seconds 10)))
+            :settings "{\"clangd\": {}}")))
 #+end_src
 
 =:initialization-options= and =:settings= are JSON object text, =:disabled-p=
@@ -184,8 +184,7 @@ edits. No physical moves or completion notifications occur in this operation.
 
 Static capabilities gate every semantic request. Unsupported operations signal
 =lsp-unsupported= with an =operation= reader. Malformed results signal
-=lsp-protocol-error=; server RPC failures and deadlines retain =lsp-rpc-error= and
-=lsp-timeout=. Requests use the existing client transport and configured deadline.
+=lsp-protocol-error=. Server RPC failures signal =lsp-rpc-error=.
 Initialization advertises UTF-16, rename preparation, literal code actions and
 resolution, annotated document/resource edits, and file-move preparation.
 Server-initiated =workspace/applyEdit= requests receive =applied:false=.
@@ -194,25 +193,31 @@ Server-initiated =workspace/applyEdit= requests receive =applied:false=.
 
 Use =lsp-transport-open= with =:command=, =:arguments=, =:directory=,
 =:request-handler=, and =:notification-handler= for a lower-level JSON-RPC
-connection. Call =lsp-transport-request= with a timeout, or
-=lsp-transport-notify= for a notification. Close it with =lsp-transport-close=.
+connection. Call =lsp-transport-request= to send a request and wait for its
+reply. Call =lsp-transport-notify= to send and flush a notification. Close with
+=lsp-transport-close= or =lsp-client-close= to cancel pending work and reap the
+owned process without waiting for a shutdown reply.
 =lsp-read-message= and =lsp-write-message= accept binary streams for framed JSON.
 
 Use =lsp-manager-client= to reuse a live client for a server name/project root
 pair or restart a dead client. =lsp-project-root= picks that root: the nearest
 directory between a file and the workspace holding one of the server's
-=:root-markers=, given canonical pathnames, falling back to the workspace. Construct =lsp-manager= with =:client-name= and
-=:client-version= to forward an application identity. Serialize pool access with
-=lsp-manager-lock= using Bordeaux Threads' recursive lock protocol. Call
-=lsp-manager-close= to close the pool.
+=:root-markers=, given canonical pathnames, falling back to the workspace.
+Construct =lsp-manager= with =:client-name= and =:client-version= to forward an
+application identity. Use =lsp-manager-lock= only for pool and configuration
+state. Call =lsp-manager-client= and =lsp-manager-map-file= without holding that
+lock. =lsp-manager-close= cancels initializing and active clients and invalidates
+in-flight mappings before they contact another server.
 
 * Bounds and errors
 
 Configure the exported =*lsp-maximum-*= variables for header/body sizes,
 stderr retention, callback queues, documents, diagnostics, client counts, and
 the project-root search depth.
-Transport failures signal =lsp-error=; remote failures signal =lsp-rpc-error=;
-request deadlines signal =lsp-timeout=. Close clients in =unwind-protect=.
+Transport failures signal =lsp-error=, remote failures signal =lsp-rpc-error=,
+and explicit close signals =lsp-cancelled= to pending operations unless a reply,
+completed write, or earlier failure already settled the operation. Close
+clients in =unwind-protect=.
 
 JSON objects use hash tables, arrays use vectors, true uses =t=, null uses =nil=,
 and explicit false uses =yason:false=. Decoded false is retained internally as

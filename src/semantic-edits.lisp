@@ -15,10 +15,8 @@
 
 (-> lsp-semantic--request (lsp-client string json-object) t)
 (defun lsp-semantic--request (client method params)
-  "Use CLIENT's bounded request lifecycle for METHOD and PARAMS."
-  (lsp-transport-request (lsp-client-transport client) method params
-                         :timeout (lsp-server-configuration-timeout-seconds
-                                   (lsp-client-configuration client))))
+  "Send METHOD and PARAMS through the transport of CLIENT."
+  (lsp-transport-request (lsp-client-transport client) method params))
 
 (-> lsp-semantic--document-params (lsp-document t) json-object)
 (defun lsp-semantic--document-params (document position)

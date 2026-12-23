@@ -91,9 +91,7 @@ unknown operation, a capability the server did not advertise, or missing input."
          (setf (gethash "position" params) position))))
     (when (string= operation "references")
       (setf (gethash "context" params) (json-object "includeDeclaration" t)))
-    (lsp-transport-request (lsp-client-transport client) (second specification) params
-                           :timeout (lsp-server-configuration-timeout-seconds
-                                     (lsp-client-configuration client)))))
+    (lsp-transport-request (lsp-client-transport client) (second specification) params)))
 
 
 ;;;; -- Extension Fan-Out --
@@ -117,24 +115,33 @@ Servers come from MANAGER's configurations, each rooted at its nearest marker
 directory between PATH and BOUNDARY, which defaults to PATH's directory. Each
 server is independent: return one plist per server, (:SERVER NAME :ROOT ROOT
 :RESULT VALUE) or (:SERVER NAME :ERROR CONDITION). Signal LSP-ERROR when no
-enabled server handles PATH."
-  (with-recursive-lock-held ((lsp-manager-lock manager))
-    (let ((configurations (lsp-configurations-for-path (lsp-manager-configurations manager)
-                                                       path)))
-      (unless configurations
-        (error 'lsp-no-matching-server :path path
-               :message                      "No enabled language server handles this file."))
-      (mapcar (lambda (configuration)
-                (let ((name (lsp-server-configuration-name configuration)))
-                  (handler-case
-                      (let* ((root   (lsp-project-root path boundary
-                                                       (lsp-server-configuration-root-markers
-                                                        configuration)))
-                             (client (lsp-manager-client manager configuration root)))
-                        (lsp-client-resync client)
-                        (list :server name
-                              :root   root
-                              :result (funcall function client (lsp-client-sync client path))))
-                    (error (condition)
-                      (list :server name :error condition)))))
-              configurations))))
+enabled server handles PATH. Signal LSP-CANCELLED if MANAGER closes during the operation."
+  (multiple-value-bind (configurations generation)
+      (with-recursive-lock-held ((lsp-manager-lock manager))
+        (values (lsp-configurations-for-path (lsp-manager-configurations manager) path)
+                (lsp-manager-generation manager)))
+    (unless configurations
+      (error 'lsp-no-matching-server :path path
+             :message                      "No enabled language server handles this file."))
+    (flet ((check-generation ()
+             (with-recursive-lock-held ((lsp-manager-lock manager))
+               (lsp-manager--check-generation manager generation))))
+      (with-recursive-lock-held ((lsp-manager-operations-lock manager))
+        (let ((rows
+                (mapcar (lambda (configuration)
+                          (check-generation)
+                          (let ((name (lsp-server-configuration-name configuration)))
+                            (handler-case
+                                (let* ((root   (lsp-project-root path boundary
+                                                                 (lsp-server-configuration-root-markers configuration)))
+                                       (client (lsp-manager--client manager configuration root
+                                                                    :generation generation)))
+                                  (lsp-client-resync client)
+                                  (list :server name
+                                        :root   root
+                                        :result (funcall function client (lsp-client-sync client path))))
+                              (error (condition)
+                                (list :server name :error condition)))))
+                        configurations)))
+          (check-generation)
+          rows)))))

@@ -8,6 +8,7 @@
                 #:json-error #:json-limit-exceeded #:json-limit-exceeded-limit
                 #:make-json-limits)
   (:import-from #:uiop #:process-alive-p)
+  (:import-from #:sb-thread #:condition-broadcast #:make-waitqueue)
   (:import-from #:bordeaux-threads
                 #:make-lock #:make-recursive-lock #:make-condition-variable
                 #:with-lock-held #:with-recursive-lock-held
@@ -21,13 +22,13 @@
    #:*lsp-maximum-clients* #:*lsp-maximum-diagnostics*
    #:lsp-error #:lsp-error-message
    #:lsp-rpc-error #:lsp-rpc-error-code #:lsp-rpc-error-data
-   #:lsp-timeout #:lsp-timeout-request-id
+   #:lsp-cancelled
    #:lsp-server-configuration
    #:lsp-server-configuration-name #:lsp-server-configuration-command
    #:lsp-server-configuration-arguments #:lsp-server-configuration-extensions
    #:lsp-server-configuration-language-id #:lsp-server-configuration-root-markers
    #:lsp-server-configuration-initialization-options
-   #:lsp-server-configuration-settings #:lsp-server-configuration-timeout-seconds
+   #:lsp-server-configuration-settings
    #:lsp-server-configuration-disabled-p
    #:lsp-read-message #:lsp-write-message
    #:lsp-transport #:lsp-transport-open #:lsp-transport-request
@@ -55,7 +56,7 @@
    #:*lsp-maximum-root-depth* #:lsp-project-root
    #:lsp-path-uri #:lsp-file-uri-components #:lsp-position
    #:*lsp-configuration-version* #:*lsp-configuration-maximum-bytes*
-   #:*lsp-configuration-maximum-servers* #:*lsp-configuration-maximum-timeout-seconds*
+   #:*lsp-configuration-maximum-servers*
    #:*lsp-configuration-maximum-string-characters*
    #:*lsp-configuration-maximum-list-elements*
    #:lsp-configuration-error #:lsp-configuration-error-pathname

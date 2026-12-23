@@ -76,8 +76,13 @@
                 :documentation "Client name supplied to every managed server.")
    (client-version :initarg :client-version :initform "0.1.0" :reader lsp-manager-client-version
                    :documentation "Client version supplied to every managed server.")
-   (lock :initform (make-recursive-lock "LSP operations") :reader lsp-manager-lock
-         :documentation "Serializes synchronization, queries, and lifecycle changes."))
+   (lock :initform (make-recursive-lock "LSP manager state") :reader lsp-manager-lock
+         :documentation "Protects the pool and configuration cache.")
+   (operations-lock :initform      (make-recursive-lock "LSP manager operations")
+                    :reader        lsp-manager-operations-lock
+                    :documentation "Serializes document synchronization and queries independently of close.")
+   (generation :initform (gensym "LSP-MANAGER-") :accessor lsp-manager-generation
+               :documentation "Identity of the current pool, replaced when close invalidates admitted work."))
   (:documentation "Registry-owned lazy language server pool; contains no persistent process state."))
 
 (-> lsp--seconds () real)
@@ -172,28 +177,32 @@
     (lsp-client--publish-diagnostics client params))
   nil)
 
-(-> lsp-client-start (lsp-server-configuration pathname
-                      &key (:client-name string) (:client-version string)) lsp-client)
-(defun lsp-client-start (configuration root &key (client-name "cl-lsp") (client-version "0.1.0"))
-  "Start and initialize one configured server, closing partial startup on failure."
-  (let ((client      (make-instance 'lsp-client :configuration configuration :root root
-                                               :client-name client-name :client-version client-version))
-        (completed-p nil))
-    (unwind-protect
-         (progn
-           (setf (lsp-client-transport client)
-                 (lsp-transport-open
-                  :command              (lsp-server-configuration-command configuration)
-                  :arguments            (lsp-server-configuration-arguments configuration)
-                  :directory            root
-                  :request-handler      (lambda (method params)
-                                          (lsp-client--server-request client method params))
-                  :notification-handler (lambda (method params)
-                                          (lsp-client--notification client method params))))
-           (let* ((reply
-                    (lsp-transport-request
-                     (lsp-client-transport client) "initialize"
-                     (json-object
+(-> lsp-client--open (lsp-client) lsp-transport)
+(defun lsp-client--open (client)
+  "Launch the server and attach its transport before any protocol waits."
+  (let ((configuration (lsp-client-configuration client)))
+    (setf (lsp-client-transport client)
+          (lsp-transport-open
+           :command              (lsp-server-configuration-command configuration)
+           :arguments            (lsp-server-configuration-arguments configuration)
+           :directory            (lsp-client-root client)
+           :request-handler      (lambda (method params)
+                                   (lsp-client--server-request client method params))
+           :notification-handler (lambda (method params)
+                                   (lsp-client--notification client method params))))))
+
+(-> lsp-client--initialize (lsp-client) (values lsp-client &optional))
+(defun lsp-client--initialize (client)
+  "Negotiate capabilities and finish the startup handshake on the attached transport."
+  (let* ((configuration  (lsp-client-configuration client))
+         (root           (lsp-client-root client))
+         (client-name    (lsp-client-name client))
+         (client-version (lsp-client-version client))
+         (transport      (lsp-client-transport client))
+         (reply
+           (lsp-transport-request
+            transport "initialize"
+            (json-object
                       "processId" nil
                       "clientInfo" (json-object "name" client-name "version" client-version)
                       "rootUri" (lsp-path-uri root)
@@ -232,43 +241,47 @@
                                      "honorsChangeAnnotations" t)
                         "hover" (json-object "contentFormat" (vector "markdown" "plaintext"))))
                       "initializationOptions"
-                      (lsp-server-configuration-initialization-options configuration))
-                     :timeout (lsp-server-configuration-timeout-seconds configuration)))
-                  (capabilities (and (hash-table-p reply) (json-get reply "capabilities"))))
-             (unless (json-object-p capabilities)
-               (error 'lsp-protocol-error :field "capabilities"
-                      :message                   "Language server returned no initialize capabilities."))
-             (unless (equal (json-get capabilities "positionEncoding" "utf-16") "utf-16")
-               (error 'lsp-protocol-error :field "positionEncoding"
-                      :message                   "Language server did not negotiate UTF-16 positions."))
-             (setf (lsp-client-capabilities client) capabilities))
-           (lsp-transport-notify (lsp-client-transport client) "initialized" (json-object))
-           (lsp-transport-notify
-            (lsp-client-transport client) "workspace/didChangeConfiguration"
-            (json-object "settings" (lsp-server-configuration-settings configuration)))
+                      (lsp-server-configuration-initialization-options configuration))))
+         (capabilities   (and (hash-table-p reply) (json-get reply "capabilities"))))
+    (unless (json-object-p capabilities)
+      (error 'lsp-protocol-error :field "capabilities"
+             :message                   "Language server returned no initialize capabilities."))
+    (unless (equal (json-get capabilities "positionEncoding" "utf-16") "utf-16")
+      (error 'lsp-protocol-error :field "positionEncoding"
+             :message                   "Language server did not negotiate UTF-16 positions."))
+    (setf (lsp-client-capabilities client) capabilities)
+    (lsp-transport-notify transport "initialized" (json-object))
+    (lsp-transport-notify
+     transport "workspace/didChangeConfiguration"
+     (json-object "settings" (lsp-server-configuration-settings configuration))))
+  client)
+
+(-> lsp-client-start (lsp-server-configuration pathname
+                      &key (:client-name string) (:client-version string)) lsp-client)
+(defun lsp-client-start (configuration root &key (client-name "cl-lsp") (client-version "0.1.0"))
+  "Start and initialize one configured server, closing partial startup if the caller unwinds."
+  (let ((client      (make-instance 'lsp-client :configuration configuration :root root
+                                               :client-name client-name :client-version client-version))
+        (completed-p nil))
+    (unwind-protect
+         (progn
+           (sb-sys:without-interrupts (lsp-client--open client))
+           (lsp-client--initialize client)
            (setf completed-p t)
            client)
-      (unless completed-p
-        (when (lsp-client-transport client)
-          (lsp-transport-close (lsp-client-transport client)))))))
+      (unless completed-p (lsp-client-close client)))))
 
 (-> lsp-client-close (lsp-client &key (:detach-p boolean)) null)
 (defun lsp-client-close (client &key detach-p)
-  "Shut down CLIENT or detach only its inherited descriptors in a saver child."
+  "Cancel and reap the server of CLIENT, or detach only inherited descriptors in a saver child."
   (let ((transport (lsp-client-transport client)))
     (when transport
       (if detach-p
-          (lsp-transport-detach transport)
-          (unwind-protect
-               (when (lsp-transport-live-p transport)
-                 ;; A failed transport signals whatever condition stopped it,
-                 ;; and the close below runs either way.
-                 ; mallet:suppress no-ignore-errors -- the shutdown handshake is best effort
-                 (ignore-errors (lsp-transport-request transport "shutdown" nil :timeout 1))
-                 ; mallet:suppress no-ignore-errors -- the shutdown handshake is best effort
-                 (ignore-errors (lsp-transport-notify transport "exit" nil)))
-            (lsp-transport-close transport)))
-      (setf (lsp-client-transport client) nil)))
+          (progn
+            (lsp-transport-detach transport)
+            (setf (lsp-client-transport client) nil))
+          ;; In-flight operations can still see the terminal transport condition.
+          (lsp-transport-close transport))))
   (flet ((forget-documents ()
            (clrhash (lsp-client-documents client))
            (setf (lsp-client-session client) (gensym "LSP-SESSION-"))))
@@ -280,36 +293,73 @@
 
 (-> lsp-manager-close (lsp-manager &key (:detach-p boolean)) null)
 (defun lsp-manager-close (manager &key detach-p)
-  "Release all clients; detachment deliberately avoids inherited locks."
+  "Cancel and release all clients, including clients waiting to initialize."
   (flet ((close-clients ()
+           (setf (lsp-manager-generation manager) (gensym "LSP-MANAGER-")
+                 (lsp-manager-loaded-p manager) nil
+                 (lsp-manager-configurations manager) nil)
            (maphash (lambda (key client)
                       (declare (ignore key))
                       (lsp-client-close client :detach-p detach-p))
                     (lsp-manager-clients manager))
-           (clrhash (lsp-manager-clients manager))
-           (setf (lsp-manager-loaded-p manager) nil
-                 (lsp-manager-configurations manager) nil)))
+           (clrhash (lsp-manager-clients manager))))
     (if detach-p
         (close-clients)
         (with-recursive-lock-held ((lsp-manager-lock manager)) (close-clients))))
   nil)
 
+(-> lsp-manager--check-generation (lsp-manager symbol) null)
+(defun lsp-manager--check-generation (manager generation)
+  "Signal cancellation if close invalidated GENERATION. Hold the manager state lock."
+  (unless (eq generation (lsp-manager-generation manager))
+    (error 'lsp-cancelled :message "LSP manager closed."))
+  nil)
+
+(-> lsp-manager--client (lsp-manager lsp-server-configuration pathname
+                           &key (:generation symbol)) (values lsp-client &optional))
+(defun lsp-manager--client (manager configuration root &key generation)
+  "Reuse or initialize one client for GENERATION. Hold the manager operations lock."
+  (let ((key         (list (lsp-server-configuration-name configuration) (namestring root)))
+        (client      nil)
+        (completed-p nil))
+    (unwind-protect
+         (progn
+           (with-recursive-lock-held ((lsp-manager-lock manager))
+             (lsp-manager--check-generation manager generation)
+             (let* ((existing  (gethash key (lsp-manager-clients manager)))
+                    (transport (and existing (lsp-client-transport existing))))
+               (when existing
+                 (when (and transport (lsp-transport-live-p transport))
+                   (return-from lsp-manager--client existing))
+                 (lsp-client-close existing)
+                 (remhash key (lsp-manager-clients manager))))
+             (when (>= (hash-table-count (lsp-manager-clients manager)) *lsp-maximum-clients*)
+               (error 'lsp-error :message "Language server limit reached; close clients before opening more."))
+             (setf client (make-instance 'lsp-client
+                                         :configuration configuration :root root
+                                         :client-name    (lsp-manager-client-name manager)
+                                         :client-version (lsp-manager-client-version manager)))
+             (sb-sys:without-interrupts
+               (lsp-client--open client)
+               (setf (gethash key (lsp-manager-clients manager)) client)))
+           (lsp-client--initialize client)
+           (with-recursive-lock-held ((lsp-manager-lock manager))
+             (lsp-manager--check-generation manager generation)
+             (setf completed-p t))
+           client)
+      (when (and client (not completed-p))
+        (with-recursive-lock-held ((lsp-manager-lock manager))
+          (lsp-client-close client)
+          (when (eq client (gethash key (lsp-manager-clients manager)))
+             (remhash key (lsp-manager-clients manager))))))))
+
 (-> lsp-manager-client (lsp-manager lsp-server-configuration pathname) lsp-client)
 (defun lsp-manager-client (manager configuration root)
   "Return a live client for CONFIGURATION and ROOT, restarting a dead process once."
-  (let* ((key      (list (lsp-server-configuration-name configuration) (namestring root)))
-         (existing (gethash key (lsp-manager-clients manager))))
-    (when existing
-      (if (and (lsp-client-transport existing)
-               (lsp-transport-live-p (lsp-client-transport existing)))
-          (return-from lsp-manager-client existing)
-          (progn (lsp-client-close existing) (remhash key (lsp-manager-clients manager)))))
-    (when (>= (hash-table-count (lsp-manager-clients manager)) *lsp-maximum-clients*)
-      (error 'lsp-error :message "Language server limit reached; close clients before opening more."))
-    (setf (gethash key (lsp-manager-clients manager))
-          (lsp-client-start configuration root
-                            :client-name    (lsp-manager-client-name manager)
-                            :client-version (lsp-manager-client-version manager)))))
+  (let ((generation (with-recursive-lock-held ((lsp-manager-lock manager))
+                      (lsp-manager-generation manager))))
+    (with-recursive-lock-held ((lsp-manager-operations-lock manager))
+      (lsp-manager--client manager configuration root :generation generation))))
 
 (-> lsp--read-document (pathname) string)
 (defun lsp--read-document (path)
@@ -343,6 +393,9 @@
          (document nil) (old-text nil) (changed-p nil) (opened-p nil)
          (transport (lsp-client-transport client)))
     (with-lock-held ((lsp-client-lock client))
+      (when transport
+        (with-lock-held ((lsp-transport-lock transport))
+          (lsp-transport--ensure-live transport)))
       (setf document (gethash uri (lsp-client-documents client)))
       (unless document
         (when (>= (hash-table-count (lsp-client-documents client)) *lsp-maximum-open-documents*)
@@ -455,12 +508,12 @@
 (-> lsp-client-diagnostics (lsp-client lsp-document &key (:wait-seconds real)) json-object)
 (defun lsp-client-diagnostics (client document &key (wait-seconds 2))
   "Pull one report and wait for quiet push reports, retaining both diagnostic sources."
-  (let ((pull-p (not (null (json-get (lsp-client-capabilities client) "diagnosticProvider")))))
+  (let ((pull-p    (not (null (json-get (lsp-client-capabilities client) "diagnosticProvider"))))
+        (transport (lsp-client-transport client)))
     (when pull-p
       (let ((reply (lsp-transport-request
-                    (lsp-client-transport client) "textDocument/diagnostic"
-                    (json-object "textDocument" (json-object "uri" (lsp-path-uri (lsp-document-path document))))
-                    :timeout (lsp-server-configuration-timeout-seconds (lsp-client-configuration client)))))
+                    transport "textDocument/diagnostic"
+                    (json-object "textDocument" (json-object "uri" (lsp-path-uri (lsp-document-path document)))))))
         ;; No previousResultId is sent: a full report is required for this snapshot.
         (unless (and (hash-table-p reply) (json-string= (json-get reply "kind") "full")
                      (vectorp (json-get reply "items")) (not (stringp (json-get reply "items"))))
@@ -482,6 +535,7 @@
                                     (>= (- (lsp--seconds) (lsp-diagnostic-report-received-at report)) 0.15))
                                   reports)))
               (return (lsp-document--diagnostic-snapshot document pull-p)))))
-        (unless (lsp-transport-live-p (lsp-client-transport client))
-          (error 'lsp-error :message "Language server exited while waiting for diagnostics."))
+        (when transport
+          (with-lock-held ((lsp-transport-lock transport))
+            (lsp-transport--ensure-live transport)))
         (sleep 0.02)))))

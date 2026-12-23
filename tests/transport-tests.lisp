@@ -56,98 +56,141 @@
       (tests--assert (string= (json-get decoded "text") "ž😀")
        "writer and reader preserve Unicode and CRLF framing"))))
 
-(-> lsp-transport-tests--server-form nil list)
-(defun lsp-transport-tests--server-form ()
-  "Return a standalone ASCII stdio fixture with a callback, timeout, and EOF."
-  '(labels ((read-frame ()
+(-> lsp-transport-tests--server-form (list) list)
+(defun lsp-transport-tests--server-form (body)
+  "Return a standalone ASCII stdio fixture that executes BODY."
+  `(labels ((read-size ()
               (let ((size nil))
                 (loop for line = (read-line *standard-input* nil nil)
-                      while (and line
-                                 (plusp
-                                  (length (string-trim '(#\Return) line))))
+                      while (and line (plusp (length (string-trim '(#\Return) line))))
                       do (when (search "Content-Length:" line)
-                           (setf size
-                                   (parse-integer line :start 15 :junk-allowed
-                                                  t))))
-                (when size
-                  (let ((body (make-string size)))
-                    (read-sequence body *standard-input*)
-                    body))))
+                           (setf size (parse-integer line :start 15 :junk-allowed t))))
+                size))
+            (read-frame ()
+              (let ((body (make-string (read-size))))
+                (read-sequence body *standard-input*)
+                body))
             (write-frame (body)
               (format t "Content-Length: ~D~C~C~C~C~A" (length body) #\Return
                       #\Newline #\Return #\Newline body)
               (finish-output)))
-     (read-frame)
-     (write-frame
-      "{\"jsonrpc\":\"2.0\",\"id\":\"callback\",\"method\":\"fixture\",\"params\":null}")
-     (unless (search "ack" (read-frame)) (sb-ext:exit :code 2))
-     (write-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}")
-     (read-frame)
-     (read-frame)
-     (read-frame)
-     (sb-ext:exit :code 0)))
+     ,@body))
 
-(-> lsp-transport-tests--open (pathname list) lsp-transport)
-(defun lsp-transport-tests--open (root form)
+(-> lsp-transport-tests--arguments (list) list)
+(defun lsp-transport-tests--arguments (body)
+  "Return the SBCL arguments that run the stdio fixture with BODY."
+  (list "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive" "--eval"
+        (with-standard-io-syntax
+          (let ((*package* (find-package '#:cl-lsp)))
+            (prin1-to-string (lsp-transport-tests--server-form body))))))
+
+(-> lsp-transport-tests--open
+    (pathname list &key (:notification-handler function)) lsp-transport)
+(defun lsp-transport-tests--open (root body &key (notification-handler (constantly nil)))
   "Start an isolated SBCL fixture over the actual stdio transport."
-  (lsp-transport-open :command (namestring sb-ext:*runtime-pathname*)
-                      :arguments
-                      (list "--noinform" "--no-sysinit" "--no-userinit"
-                            "--non-interactive" "--eval"
-                            (with-standard-io-syntax
-                             (let ((*package* (find-package '#:cl-lsp)))
-                               (prin1-to-string form))))
+  (lsp-transport-open :command              (namestring sb-ext:*runtime-pathname*)
+                      :arguments            (lsp-transport-tests--arguments body)
                       :directory root :request-handler
                       (lambda (method params)
                         (declare (ignore params))
                         (assert (string= method "fixture"))
                         "ack")
-                      :notification-handler
-                      (lambda (method params)
-                        (declare (ignore method params)))))
+                      :notification-handler notification-handler))
+
+(-> lsp-transport-tests--assert-closed (lsp-transport t list) null)
+(defun lsp-transport-tests--assert-closed (transport process threads)
+  "Check that close released all resources owned by TRANSPORT."
+  (tests--assert (and (null (lsp-transport-process transport))
+                      (not (process-alive-p process)))
+    "closed server is reaped")
+  (tests--assert (notany #'thread-alive-p threads) "all transport workers have stopped")
+  (tests--assert (notany #'open-stream-p
+                        (list (lsp-transport-input transport) (lsp-transport-output transport)
+                              (lsp-transport-error-output transport)))
+    "all server pipes are closed")
+  nil)
 
 (-> test-lsp-transport-process-lifecycle nil null)
 (defun test-lsp-transport-process-lifecycle ()
-  "Exercise real pipes, callback replies, request deadlines, EOF, and process cleanup."
+  "Test callback replies, EOF propagation, and cleanup over real pipes."
   (with-test-directory (configuration)
-   (let* ((transport
-           (lsp-transport-tests--open configuration
-            (lsp-transport-tests--server-form)))
-          (process (lsp-transport-process transport))
-          (threads (copy-list (lsp-transport-threads transport))))
-     (unwind-protect
-         (progn
-          (tests--assert
-           (eq t (lsp-transport-request transport "roundtrip" nil :timeout 10))
-           "real server answers after a client callback")
-          (tests--assert
-           (handler-case
-            (progn
-             (lsp-transport-request transport "timeout" nil :timeout 0.1)
-             nil)
-            (lsp-timeout nil t))
-           "unanswered request times out")
-          (tests--assert
-           (zerop (hash-table-count (lsp-transport-pending transport)))
-           "timeout removes the pending request")
-          (tests--assert
-           (handler-case
-            (progn (lsp-transport-request transport "eof" nil :timeout 10) nil)
-            (lsp-timeout nil nil) (lsp-error nil t))
-           "server EOF wakes a waiting request without waiting for its deadline"))
-       (lsp-transport-close transport))
-     (tests--assert (not (process-alive-p process)) "closed server is reaped")
-     (tests--assert
-      (every (lambda (thread) (not (thread-alive-p thread))) threads)
-      "all transport threads have stopped"))
-   (let* ((transport (lsp-transport-tests--open configuration '(sleep 60)))
-          (process   (lsp-transport-process transport)))
-     (unwind-protect
-         (progn
-          (sb-sys:with-deadline (:seconds 0.01)
-            (lsp-transport-close transport))
-          (tests--assert (not (process-alive-p process))
-           "cleanup reaps a stubborn server even under a shorter caller deadline"))
-       (when (lsp-transport-process transport)
-         (lsp-transport-close transport)))))
+    (let* ((transport
+             (lsp-transport-tests--open
+              configuration
+              '((read-frame)
+                (write-frame "{\"jsonrpc\":\"2.0\",\"id\":\"callback\",\"method\":\"fixture\"}")
+                (unless (search "ack" (read-frame)) (sb-ext:exit :code 2))
+                (write-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}")
+                (read-frame))))
+           (process (lsp-transport-process transport))
+           (threads (copy-list (lsp-transport-threads transport)))
+           (failure nil))
+      (unwind-protect
+           (sb-sys:with-deadline (:seconds 10)
+             (tests--assert (eq t (lsp-transport-request transport "roundtrip" nil))
+               "server answers after it receives the client callback result")
+             (setf failure (handler-case (lsp-transport-request transport "eof" nil)
+                             (lsp-error (condition) condition)))
+             (tests--assert (and (typep failure 'lsp-error)
+                                 (not (typep failure 'lsp-cancelled)))
+               "server EOF wakes a waiting request with a transport failure"))
+        (lsp-transport-close transport))
+      (tests--assert (eq failure (lsp-transport-failure transport))
+        "explicit close preserves the previously observed failure")
+      (lsp-transport-tests--assert-closed transport process threads)))
+  nil)
+
+(-> test-lsp-transport-cancellation nil null)
+(defun test-lsp-transport-cancellation ()
+  "Test explicit close with an unanswered request and a blocked pipe writer."
+  (with-test-directory (configuration)
+    (let* ((pending (sb-thread:make-semaphore))
+           (blocked (sb-thread:make-semaphore))
+           (transport
+             (lsp-transport-tests--open
+              configuration
+              '((read-frame)
+                (write-frame "{\"jsonrpc\":\"2.0\",\"method\":\"pending\"}")
+                (assert (> (read-size) (* 2 1024 1024)))
+                (read-char *standard-input*)
+                (write-frame "{\"jsonrpc\":\"2.0\",\"method\":\"blocked\"}")
+                (sleep 60))
+              :notification-handler
+              (lambda (method params)
+                (declare (ignore params))
+                (sb-thread:signal-semaphore (if (string= method "pending") pending blocked)))))
+           (process (lsp-transport-process transport))
+           (threads (copy-list (lsp-transport-threads transport)))
+           (request nil)
+           (sender  nil))
+      (unwind-protect
+           (progn
+             (setf request (make-thread
+                            (lambda ()
+                              (handler-case (lsp-transport-request transport "unanswered" nil)
+                                (lsp-cancelled (condition) condition)))))
+             (tests--assert (sb-thread:wait-on-semaphore pending :timeout 10)
+               "server read the first request without answering it")
+             (setf sender (make-thread
+                           (lambda ()
+                             (handler-case
+                                 (lsp-transport-notify transport "large" (make-string (* 2 1024 1024)
+                                                                             :initial-element #\x))
+                               (lsp-cancelled (condition) condition)))))
+             (tests--assert (sb-thread:wait-on-semaphore blocked :timeout 10)
+               "server began receiving the large frame and stopped before consuming it")
+             (lsp-transport-close transport)
+             (dolist (thread (list request sender))
+               (let ((result (sb-thread:join-thread thread :timeout 10 :default nil)))
+                 (tests--assert (and (typep result 'lsp-cancelled)
+                                     (eq result (lsp-transport-failure transport)))
+                   "each waiter receives the same explicit cancellation")))
+             (tests--assert (zerop (hash-table-count (lsp-transport-pending transport)))
+               "cancelled requests deregister before returning")
+             (lsp-transport-tests--assert-closed transport process threads))
+        (lsp-transport-close transport)
+        (dolist (thread (remove nil (list request sender)))
+          (when (thread-alive-p thread)
+            (destroy-thread thread)
+            (sb-thread:join-thread thread :default nil))))))
   nil)
