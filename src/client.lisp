@@ -68,21 +68,28 @@
 (defclass lsp-manager ()
   ((clients :initform (make-hash-table :test #'equal) :reader lsp-manager-clients
             :documentation "Project/server identities mapped to clients.")
+   (closing-clients :initform nil :accessor lsp-manager-closing-clients
+                    :documentation "Detached clients with cleanup still in progress.")
    (configurations :initform nil :accessor lsp-manager-configurations
                    :documentation "Validated user configuration, loaded lazily.")
    (loaded-p :initform nil :accessor lsp-manager-loaded-p
              :documentation "Whether configuration has been loaded.")
+   (configuration-lock :initform      (make-recursive-lock "LSP configuration loading")
+                       :reader        lsp-manager-configuration-lock
+                       :documentation "Serializes configuration loaders without blocking shutdown.")
+   (retired-p :initform nil :accessor lsp-manager-retired-p
+              :documentation "Whether this manager has permanently stopped accepting work.")
    (client-name :initarg :client-name :initform "cl-lsp" :reader lsp-manager-client-name
                 :documentation "Client name supplied to every managed server.")
    (client-version :initarg :client-version :initform "0.1.0" :reader lsp-manager-client-version
                    :documentation "Client version supplied to every managed server.")
    (lock :initform (make-recursive-lock "LSP manager state") :reader lsp-manager-lock
-         :documentation "Protects the pool and configuration cache.")
+         :documentation "Protects lifecycle state, the pool and the configuration cache.")
    (operations-lock :initform      (make-recursive-lock "LSP manager operations")
                     :reader        lsp-manager-operations-lock
                     :documentation "Serializes document synchronization and queries independently of close.")
    (generation :initform (gensym "LSP-MANAGER-") :accessor lsp-manager-generation
-               :documentation "Identity of the current pool, replaced when close invalidates admitted work."))
+               :documentation "Identity of the current pool, replaced on close or retirement."))
   (:documentation "Registry-owned lazy language server pool; contains no persistent process state."))
 
 (-> lsp--seconds () real)
@@ -179,17 +186,18 @@
 
 (-> lsp-client--open (lsp-client) lsp-transport)
 (defun lsp-client--open (client)
-  "Launch the server and attach its transport before any protocol waits."
+  "Attach the process before starting workers. The caller owns cleanup on failure."
   (let ((configuration (lsp-client-configuration client)))
     (setf (lsp-client-transport client)
-          (lsp-transport-open
+          (lsp-transport--launch
            :command              (lsp-server-configuration-command configuration)
            :arguments            (lsp-server-configuration-arguments configuration)
            :directory            (lsp-client-root client)
            :request-handler      (lambda (method params)
                                    (lsp-client--server-request client method params))
            :notification-handler (lambda (method params)
-                                   (lsp-client--notification client method params))))))
+                                   (lsp-client--notification client method params))))
+    (lsp-transport--start-workers (lsp-client-transport client))))
 
 (-> lsp-client--initialize (lsp-client) (values lsp-client &optional))
 (defun lsp-client--initialize (client)
@@ -291,26 +299,68 @@
           (forget-documents))))
   nil)
 
-(-> lsp-manager-close (lsp-manager &key (:detach-p boolean)) null)
-(defun lsp-manager-close (manager &key detach-p)
-  "Cancel and release all clients, including clients waiting to initialize."
-  (flet ((close-clients ()
-           (setf (lsp-manager-generation manager) (gensym "LSP-MANAGER-")
-                 (lsp-manager-loaded-p manager) nil
-                 (lsp-manager-configurations manager) nil)
+(-> lsp-manager--release-clients (lsp-manager &key (:retire-p boolean) (:detach-p boolean)) null)
+(defun lsp-manager--release-clients (manager &key retire-p detach-p)
+  "Invalidate admitted work and take a snapshot of the clients to release.
+If RETIRE-P is true, stop admitting work permanently. DETACH-P is for a saver
+child only and uses no locks. Clean up the snapshot outside the state lock."
+  (flet ((detach-clients ()
+           (unless (lsp-manager-retired-p manager)
+             (setf (lsp-manager-retired-p manager) retire-p
+                   (lsp-manager-generation manager) (gensym "LSP-MANAGER-")
+                   (lsp-manager-loaded-p manager) nil
+                   (lsp-manager-configurations manager) nil))
            (maphash (lambda (key client)
                       (declare (ignore key))
-                      (lsp-client-close client :detach-p detach-p))
+                      (push client (lsp-manager-closing-clients manager)))
                     (lsp-manager-clients manager))
-           (clrhash (lsp-manager-clients manager))))
+           (clrhash (lsp-manager-clients manager))
+           (lsp-manager-closing-clients manager)))
     (if detach-p
-        (close-clients)
-        (with-recursive-lock-held ((lsp-manager-lock manager)) (close-clients))))
+        (progn
+          (dolist (client (detach-clients))
+            (lsp-client-close client :detach-p t))
+          (setf (lsp-manager-closing-clients manager) nil))
+        (let ((clients (with-recursive-lock-held ((lsp-manager-lock manager))
+                         (detach-clients))))
+          ;; A concurrent shutdown can also wait for these transports to reap.
+          (dolist (client clients)
+            (lsp-client-close client)
+            (with-recursive-lock-held ((lsp-manager-lock manager))
+              (setf (lsp-manager-closing-clients manager)
+                    (remove client (lsp-manager-closing-clients manager) :test #'eq)))))))
   nil)
+
+(-> lsp-manager-close (lsp-manager &key (:detach-p boolean)) null)
+(defun lsp-manager-close (manager &key detach-p)
+  "Cancel and release managed clients and invalidate the configuration cache.
+A live manager may be used again after close. With DETACH-P, only detach
+inherited resources in a saver child. Return NIL."
+  (lsp-manager--release-clients manager :detach-p detach-p))
+
+(-> lsp-manager-retire (lsp-manager) null)
+(defun lsp-manager-retire (manager)
+  "Permanently stop admitting work on MANAGER, cancel clients and reap their servers.
+Retirement is idempotent. Return NIL after releasing the managed transports."
+  (lsp-manager--release-clients manager :retire-p t))
+
+(-> lsp-manager--check-active (lsp-manager) null)
+(defun lsp-manager--check-active (manager)
+  "Signal LSP-CANCELLED if MANAGER is retired. Hold the manager state lock."
+  (when (lsp-manager-retired-p manager)
+    (error 'lsp-cancelled :message "LSP manager retired."))
+  nil)
+
+(-> lsp-manager-check-active (lsp-manager) null)
+(defun lsp-manager-check-active (manager)
+  "Signal LSP-CANCELLED if MANAGER is retired. Otherwise, return NIL."
+  (with-recursive-lock-held ((lsp-manager-lock manager))
+    (lsp-manager--check-active manager)))
 
 (-> lsp-manager--check-generation (lsp-manager symbol) null)
 (defun lsp-manager--check-generation (manager generation)
-  "Signal cancellation if close invalidated GENERATION. Hold the manager state lock."
+  "Signal cancellation if GENERATION is no longer active. Hold the manager state lock."
+  (lsp-manager--check-active manager)
   (unless (eq generation (lsp-manager-generation manager))
     (error 'lsp-cancelled :message "LSP manager closed."))
   nil)
@@ -324,15 +374,18 @@
         (completed-p nil))
     (unwind-protect
          (progn
-           (with-recursive-lock-held ((lsp-manager-lock manager))
-             (lsp-manager--check-generation manager generation)
-             (let* ((existing  (gethash key (lsp-manager-clients manager)))
-                    (transport (and existing (lsp-client-transport existing))))
-               (when existing
-                 (when (and transport (lsp-transport-live-p transport))
-                   (return-from lsp-manager--client existing))
-                 (lsp-client-close existing)
-                 (remhash key (lsp-manager-clients manager))))
+            (let ((existing
+                    (with-recursive-lock-held ((lsp-manager-lock manager))
+                      (lsp-manager--check-generation manager generation)
+                      (let* ((existing  (gethash key (lsp-manager-clients manager)))
+                             (transport (and existing (lsp-client-transport existing))))
+                        (when (and transport (lsp-transport-live-p transport))
+                          (return-from lsp-manager--client existing))
+                        existing))))
+              (when existing (lsp-client-close existing)))
+            (with-recursive-lock-held ((lsp-manager-lock manager))
+              (lsp-manager--check-generation manager generation)
+              (remhash key (lsp-manager-clients manager))
              (when (>= (hash-table-count (lsp-manager-clients manager)) *lsp-maximum-clients*)
                (error 'lsp-error :message "Language server limit reached; close clients before opening more."))
              (setf client (make-instance 'lsp-client
@@ -340,23 +393,26 @@
                                          :client-name    (lsp-manager-client-name manager)
                                          :client-version (lsp-manager-client-version manager)))
              (sb-sys:without-interrupts
-               (lsp-client--open client)
-               (setf (gethash key (lsp-manager-clients manager)) client)))
+               ;; Keep failed starts visible to shutdown until cleanup completes.
+               (setf (gethash key (lsp-manager-clients manager)) client)
+               (lsp-client--open client)))
            (lsp-client--initialize client)
            (with-recursive-lock-held ((lsp-manager-lock manager))
              (lsp-manager--check-generation manager generation)
              (setf completed-p t))
            client)
       (when (and client (not completed-p))
+        (lsp-client-close client)
         (with-recursive-lock-held ((lsp-manager-lock manager))
-          (lsp-client-close client)
           (when (eq client (gethash key (lsp-manager-clients manager)))
-             (remhash key (lsp-manager-clients manager))))))))
+            (remhash key (lsp-manager-clients manager))))))))
 
 (-> lsp-manager-client (lsp-manager lsp-server-configuration pathname) lsp-client)
 (defun lsp-manager-client (manager configuration root)
-  "Return a live client for CONFIGURATION and ROOT, restarting a dead process once."
+  "Return a live client for CONFIGURATION and ROOT, restarting a dead process once.
+Signal LSP-CANCELLED if MANAGER is retired or close invalidates this acquisition."
   (let ((generation (with-recursive-lock-held ((lsp-manager-lock manager))
+                      (lsp-manager--check-active manager)
                       (lsp-manager-generation manager))))
     (with-recursive-lock-held ((lsp-manager-operations-lock manager))
       (lsp-manager--client manager configuration root :generation generation))))

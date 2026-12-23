@@ -73,8 +73,9 @@
    (let ((requests nil) (notifications nil) (identity nil) (transport (lsp-client-tests--transport)))
      (lsp-client-tests--with-replacements
       (list
-       (list 'lsp-transport-open
-             (lambda (&rest arguments) (declare (ignore arguments)) transport))
+        (list 'lsp-transport--launch
+              (lambda (&rest arguments) (declare (ignore arguments)) transport))
+        (list 'lsp-transport--start-workers #'identity)
        (list 'lsp-transport-request
              (lambda (ignored method params)
                 (declare (ignore ignored))
@@ -223,7 +224,7 @@
 
 (-> test-lsp-client-manager-reuse-restart-and-cleanup nil boolean)
 (defun test-lsp-client-manager-reuse-restart-and-cleanup ()
-  "Test lazy client reuse, dead-client restart, and manager cleanup."
+  "Test reuse, dead-client restart, and reconfiguration and reopening after close."
   (with-test-directory (configuration)
    (let* ((root                 configuration)
           (server-configuration (lsp-client-tests--configuration))
@@ -251,12 +252,15 @@
         (lsp-client-tests--assert
          (eq one (lsp-manager-client manager server-configuration root)))
         (setf (lsp-client-transport one) nil)
-        (lsp-manager-client manager server-configuration root)
-        (lsp-client-tests--assert (= starts 2))
-        (lsp-manager-close manager)
-        (lsp-client-tests--assert (= closes 2))
-        (lsp-client-tests--assert
-         (zerop (hash-table-count (lsp-manager-clients manager)))))))))
+        (let ((replacement (lsp-manager-client manager server-configuration root)))
+          (lsp-client-tests--assert (= starts 2))
+          (lsp-manager-close manager)
+          (lsp-client-tests--assert (= closes 2))
+          (lsp-manager-configurations-load manager (lambda () (list server-configuration)))
+          (let ((reopened (lsp-manager-client manager server-configuration root)))
+            (tests--assert (and (not (eq replacement reopened)) (= starts 3))
+                           "a reconfigured manager opens a fresh client after close"))
+          (lsp-manager-close manager)))))))
 
 (-> test-lsp-client-independent-diagnostic-sources nil null)
 (defun test-lsp-client-independent-diagnostic-sources ()
@@ -347,60 +351,75 @@
                  :extensions '(".txt") :language-id "text" :root-markers nil
                  :initialization-options (json-object) :settings (json-object) :disabled-p nil))
 
+(-> lsp-client-tests--manager-cancellation (symbol boolean) null)
+(defun lsp-client-tests--manager-cancellation (shutdown active-p)
+  "Run SHUTDOWN during initialize or, with ACTIVE-P, during an RPC over real pipes."
+  (with-test-directory (root)
+    (let* ((manager   (make-instance 'lsp-manager))
+           (path      (tests--write-text (merge-pathnames "fixture.txt" root) "x"))
+           (blocked   (merge-pathnames "blocked" root))
+           (first-server
+             (lsp-client-tests--blocking-server
+              "first"
+              `((assert (search "initialize" (read-frame)))
+                ,@(when active-p
+                    '((write-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"documentSymbolProvider\":true}}}")
+                      (assert (search "initialized" (read-frame)))
+                      (assert (search "workspace/didChangeConfiguration" (read-frame)))
+                      (assert (search "textDocument/documentSymbol" (read-frame)))))
+                (with-open-file (stream "blocked" :direction :output) (write-line "ready" stream))
+                (loop (sleep 60)))))
+           (second-server
+             (lsp-client-tests--blocking-server "second" '((loop (sleep 60)))))
+           (open      (symbol-function 'lsp-client--open))
+           (starts    nil)
+           (operation nil)
+           (closer    nil))
+      (lsp-manager-configurations-load manager (lambda () (list first-server second-server)))
+      (lsp-client-tests--with-replacements
+       (list (list 'lsp-client--open
+                   (lambda (client)
+                     (push (lsp-client-configuration client) starts)
+                     (funcall open client))))
+       (unwind-protect
+            (progn
+              (setf operation
+                    (make-thread
+                     (lambda ()
+                       (handler-case
+                           (lsp-manager-map-file
+                            manager path (lambda (client document)
+                                           (lsp-client-query client "document-symbols" document)))
+                         (error (condition) condition)))))
+              (sb-sys:with-deadline (:seconds 10)
+                (loop until (probe-file blocked) do (sleep 0.01)))
+              (let* ((transport
+                       (with-recursive-lock-held ((lsp-manager-lock manager))
+                         (lsp-client-transport
+                          (first (alexandria:hash-table-values (lsp-manager-clients manager))))))
+                     (process (lsp-transport-process transport))
+                     (threads (copy-list (lsp-transport-threads transport))))
+                (setf closer (make-thread (lambda () (funcall shutdown manager) t)))
+                (tests--assert (sb-thread:join-thread closer :timeout 10 :default nil)
+                              "manager shutdown returns while the server is withholding its reply")
+                (tests--assert
+                 (typep (sb-thread:join-thread operation :timeout 10 :default nil) 'lsp-cancelled)
+                 "the invalidated operation signals cancellation")
+                (tests--assert (equal starts (list first-server)) "fan-out did not start a later server")
+                (tests--assert (typep (lsp-transport-failure transport) 'lsp-cancelled)
+                              "manager shutdown cancels the real blocked transport")
+                (lsp-transport-tests--assert-closed transport process threads)))
+         (when (and operation (thread-alive-p operation))
+           (destroy-thread operation)
+           (sb-thread:join-thread operation :default nil))
+         (when closer (sb-thread:join-thread closer :timeout 10 :default nil))
+         (lsp-manager-close manager)))))
+  nil)
+
 (-> test-lsp-manager-cancellation () null)
 (defun test-lsp-manager-cancellation ()
-  "Test manager close during both initialize and a document query over real pipes."
-  (dolist (active-p '(nil t))
-    (with-test-directory (root)
-      (let* ((manager   (make-instance 'lsp-manager))
-             (path      (tests--write-text (merge-pathnames "fixture.txt" root) "x"))
-             (blocked   (merge-pathnames "blocked" root))
-             (first-server
-               (lsp-client-tests--blocking-server
-                "first"
-                `((assert (search "initialize" (read-frame)))
-                  ,@(when active-p
-                      '((write-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"documentSymbolProvider\":true}}}")
-                        (assert (search "initialized" (read-frame)))
-                        (assert (search "workspace/didChangeConfiguration" (read-frame)))
-                        (assert (search "textDocument/documentSymbol" (read-frame)))))
-                  (with-open-file (stream "blocked" :direction :output) (write-line "ready" stream))
-                  (sleep 60))))
-             (second-server
-               (lsp-client-tests--blocking-server "second" '((sleep 60))))
-             (operation nil)
-             (closer    nil))
-        (lsp-manager-configurations-load manager (lambda () (list first-server second-server)))
-        (unwind-protect
-             (progn
-               (setf operation
-                     (make-thread
-                      (lambda ()
-                        (handler-case
-                            (lsp-manager-map-file
-                             manager path (lambda (client document)
-                                            (lsp-client-query client "document-symbols" document)))
-                          (error (condition) condition)))))
-               (sb-sys:with-deadline (:seconds 10)
-                 (loop until (probe-file blocked) do (sleep 0.01)))
-               (let* ((transport
-                        (with-recursive-lock-held ((lsp-manager-lock manager))
-                          (lsp-client-transport
-                           (first (alexandria:hash-table-values (lsp-manager-clients manager))))))
-                      (process (lsp-transport-process transport))
-                      (threads (copy-list (lsp-transport-threads transport))))
-                 (setf closer (make-thread (lambda () (lsp-manager-close manager) t)))
-                 (tests--assert (sb-thread:join-thread closer :timeout 10 :default nil)
-                   "manager close does not wait for the in-flight operation")
-                 (tests--assert
-                  (typep (sb-thread:join-thread operation :timeout 10 :default nil) 'lsp-cancelled)
-                  "the invalidated operation signals cancellation without contacting the second server")
-                 (tests--assert (typep (lsp-transport-failure transport) 'lsp-cancelled)
-                   "manager close cancels the real blocked transport")
-                 (lsp-transport-tests--assert-closed transport process threads)))
-          (when (and operation (thread-alive-p operation))
-            (destroy-thread operation)
-            (sb-thread:join-thread operation :default nil))
-          (when closer (sb-thread:join-thread closer :timeout 10 :default nil))
-          (lsp-manager-close manager)))))
+  "Test that both reusable close and retirement cancel and reap blocked servers."
+  (dolist (shutdown '(lsp-manager-close lsp-manager-retire))
+    (dolist (active-p '(nil t))
+      (lsp-client-tests--manager-cancellation shutdown active-p)))
   nil)

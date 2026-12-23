@@ -44,3 +44,157 @@
          "no matching server has a typed pathname-bearing condition")
         (lsp-manager-close manager))))
   t)
+
+(-> lsp-manager-tests--cancelled-p (function) boolean)
+(defun lsp-manager-tests--cancelled-p (function)
+  "Call FUNCTION and report whether it signalled LSP-CANCELLED."
+  (handler-case (progn (funcall function) nil)
+    (lsp-cancelled () t)))
+
+(-> lsp-manager-tests--retire-while-gated (lsp-manager function) null)
+(defun lsp-manager-tests--retire-while-gated (manager operation)
+  "Retire MANAGER while OPERATION is paused at the gate passed to it."
+  (let ((entered (sb-thread:make-semaphore))
+        (release (sb-thread:make-semaphore))
+        (worker  nil)
+        (retirer nil))
+    (unwind-protect
+         (progn
+           (setf worker
+                 (make-thread
+                  (lambda ()
+                    (lsp-manager-tests--cancelled-p
+                     (lambda ()
+                       (funcall operation
+                                (lambda ()
+                                  (sb-thread:signal-semaphore entered)
+                                  (sb-thread:wait-on-semaphore release))))))))
+           (tests--assert (sb-thread:wait-on-semaphore entered :timeout 10) "operation reached its gate")
+           (setf retirer (make-thread (lambda () (lsp-manager-retire manager) t)))
+           (tests--assert (sb-thread:join-thread retirer :timeout 10 :default nil)
+                         "retirement completes before the admitted operation resumes")
+           (sb-thread:signal-semaphore release)
+           (tests--assert (sb-thread:join-thread worker :timeout 10 :default nil)
+                         "the resumed operation signals cancellation"))
+      (sb-thread:signal-semaphore release)
+      (dolist (thread (list worker retirer))
+        (when (and thread (thread-alive-p thread))
+          (sb-thread:join-thread thread :timeout 10 :default nil)
+          (when (thread-alive-p thread)
+            (destroy-thread thread)
+            (sb-thread:join-thread thread :default nil))))))
+  nil)
+
+(-> test-lsp-manager-retirement () null)
+(defun test-lsp-manager-retirement ()
+  "Test retirement at configuration and process admission boundaries."
+  (with-test-directory (root)
+    (let ((path          (merge-pathnames "example.txt" root))
+          (configuration (lsp-client-tests--configuration)))
+      (let ((manager (make-instance 'lsp-manager))
+            (loads   0))
+        (lsp-manager-check-active manager)
+        (lsp-manager-tests--retire-while-gated
+         manager (lambda (gate)
+                   (lsp-manager-configurations-load manager
+                                                    (lambda () (funcall gate) (list configuration)))))
+        (tests--assert (not (lsp-manager-loaded-p manager)) "retirement discards an admitted loader result")
+        (lsp-manager-retire manager)
+        (lsp-manager-close manager)
+        (dolist (operation
+                  (list (lambda () (lsp-manager-configurations-load manager (lambda () (incf loads) nil)))
+                        (lambda () (lsp-manager-status manager))
+                        (lambda () (lsp-manager-check-active manager))
+                        (lambda () (lsp-manager-client manager configuration root))
+                        (lambda () (lsp-manager-map-file manager path (constantly nil)))))
+          (tests--assert (lsp-manager-tests--cancelled-p operation) "a retired manager rejects new work"))
+        (tests--assert (zerop loads) "retired configuration admission does not call the loader"))
+      (let ((manager (make-instance 'lsp-manager))
+            (starts  0))
+        (lsp-manager-configurations-load manager (lambda () (list configuration)))
+        (lsp-manager-tests--retire-while-gated
+         manager (lambda (gate)
+                   (tests--call-with-replacements
+                    (list (list 'lsp-project-root (lambda (&rest ignored) (declare (ignore ignored))
+                                                   (funcall gate) root))
+                          (list 'lsp-client--open (lambda (client) (declare (ignore client))
+                                                   (incf starts) nil)))
+                    (lambda () (lsp-manager-map-file manager path (constantly nil))))))
+        (tests--assert (zerop starts) "an admitted map cannot open a client after retirement"))
+      (let ((manager  (make-instance 'lsp-manager))
+            (client   (lsp-client-tests--client root))
+            (closer   nil)
+            (gate     nil)
+            (released nil))
+        (setf (gethash "test" (lsp-manager-clients manager)) client)
+        (tests--call-with-replacements
+         (list (list 'lsp-client-close
+                     (lambda (closing-client &key detach-p)
+                       (declare (ignore detach-p))
+                       (if (eq closer (current-thread))
+                           (funcall gate)
+                           (setf released closing-client))
+                       nil)))
+         (lambda ()
+           (lsp-manager-tests--retire-while-gated
+            manager (lambda (pause)
+                      (setf closer (current-thread) gate pause)
+                      (lsp-manager-close manager)
+                      (lsp-manager-check-active manager)))))
+        (tests--assert (eq released client) "retirement releases a client detached by concurrent close"))))
+  nil)
+
+(-> test-lsp-partial-transport-start () null)
+(defun test-lsp-partial-transport-start ()
+  "Test cleanup of a real process after its second worker fails to start."
+  (dolist (managed-p '(nil t))
+    (with-test-directory (root)
+      (let* ((body          '((loop (sleep 60))))
+             (configuration (lsp-client-tests--blocking-server "partial" body))
+             (manager       (make-instance 'lsp-manager))
+             (path          (merge-pathnames "fixture.txt" root))
+             (make-worker   (symbol-function 'make-thread))
+             (close         (symbol-function 'lsp-transport-close))
+             (failure       (make-condition 'lsp-error :message "Injected worker startup failure."))
+             (started       0)
+             (transport     nil)
+             (process       nil)
+             (threads       nil)
+             (operation     nil)
+             (gate          nil))
+        (tests--call-with-replacements
+         (list (list 'make-thread
+                     (lambda (function &rest arguments)
+                       (when (and (equal (getf arguments :name) "LSP transport")
+                                  (= (incf started) 2))
+                         (error failure))
+                       (apply make-worker function arguments)))
+               (list 'lsp-transport-close
+                     (lambda (closing-transport)
+                       (when (and (eq (current-thread) operation) (null transport))
+                         (setf transport closing-transport
+                               process   (lsp-transport-process transport)
+                               threads   (copy-list (lsp-transport-threads transport)))
+                         (when gate
+                           (funcall gate)
+                           (tests--assert (null (lsp-transport-process transport))
+                                         "retirement reaped the partial process before startup unwound")))
+                       (funcall close closing-transport))))
+         (lambda ()
+           (if managed-p
+               (progn
+                 (lsp-manager-configurations-load manager (lambda () (list configuration)))
+                 (lsp-manager-tests--retire-while-gated
+                  manager (lambda (pause)
+                            (setf operation (current-thread) gate pause)
+                            (lsp-manager-map-file manager path (constantly nil)))))
+               (progn
+                 (setf operation (current-thread))
+                 (tests--assert
+                  (eq failure
+                      (handler-case (lsp-transport-tests--open root body)
+                        (lsp-error (condition) condition)))
+                  "standalone open signals the worker startup failure")))))
+        (tests--assert (and process (= (length threads) 1)) "a real process and one worker started")
+        (lsp-transport-tests--assert-closed transport process threads))))
+  nil)

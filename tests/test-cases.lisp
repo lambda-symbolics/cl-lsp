@@ -22,6 +22,8 @@
                          test-lsp-manager-cancellation
                          test-lsp-document-snapshots
                          test-lsp-manager-state
+                         test-lsp-manager-retirement
+                         test-lsp-partial-transport-start
                          test-lsp-file-uris
                          test-lsp-project-roots
                          test-lsp-json-boundaries

@@ -115,9 +115,11 @@ Servers come from MANAGER's configurations, each rooted at its nearest marker
 directory between PATH and BOUNDARY, which defaults to PATH's directory. Each
 server is independent: return one plist per server, (:SERVER NAME :ROOT ROOT
 :RESULT VALUE) or (:SERVER NAME :ERROR CONDITION). Signal LSP-ERROR when no
-enabled server handles PATH. Signal LSP-CANCELLED if MANAGER closes during the operation."
+enabled server handles PATH. Signal LSP-CANCELLED if MANAGER is retired or if
+close invalidates this operation."
   (multiple-value-bind (configurations generation)
       (with-recursive-lock-held ((lsp-manager-lock manager))
+        (lsp-manager--check-active manager)
         (values (lsp-configurations-for-path (lsp-manager-configurations manager) path)
                 (lsp-manager-generation manager)))
     (unless configurations

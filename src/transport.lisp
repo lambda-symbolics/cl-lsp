@@ -308,29 +308,45 @@
     (error () nil))
   nil)
 
+(-> lsp-transport--launch (&key (:command string) (:arguments list) (:directory pathname)
+                                (:request-handler function) (:notification-handler function))
+    (values lsp-transport &optional))
+(defun lsp-transport--launch (&key command arguments directory request-handler notification-handler)
+  "Launch the process and return its owned pipes before starting any workers."
+  (let ((process (uiop:launch-program (cons command arguments) :directory directory
+                                     :input ':stream :output ':stream :error-output ':stream
+                                     :element-type                        '(unsigned-byte 8))))
+    (make-instance 'lsp-transport :process      process
+                                  :input        (uiop:process-info-output process)
+                                  :output       (uiop:process-info-input process)
+                                  :error-output (uiop:process-info-error-output process)
+                                  :request-handler request-handler :notification-handler notification-handler)))
+
+(-> lsp-transport--start-workers (lsp-transport) (values lsp-transport &optional))
+(defun lsp-transport--start-workers (transport)
+  "Start and record workers. The caller owns TRANSPORT and cleans up on failure."
+  (dolist (function (list #'lsp--reader-loop #'lsp--stderr-loop
+                          #'lsp-transport--writer-loop #'lsp-transport--callback-loop))
+    (let ((function function))
+      (push (make-thread (lambda () (funcall function transport)) :name "LSP transport")
+            (lsp-transport-threads transport))))
+  transport)
+
 (-> lsp-transport-open (&key (:command string) (:arguments list) (:directory pathname)
-                            (:request-handler function) (:notification-handler function)) lsp-transport)
+                             (:request-handler function) (:notification-handler function)) lsp-transport)
 (defun lsp-transport-open (&key command arguments directory request-handler notification-handler)
   "Start a trusted local command with binary pipes and transport worker threads."
-  (let* ((process    (uiop:launch-program (cons command arguments) :directory directory
-                                        :input ':stream :output ':stream :error-output ':stream
-                                        :element-type                         '(unsigned-byte 8)))
-         (transport  (make-instance 'lsp-transport :process process
-                                     :input                 (uiop:process-info-output process)
-                                     :output                (uiop:process-info-input process)
-                                     :error-output          (uiop:process-info-error-output process)
-                                     :request-handler request-handler :notification-handler notification-handler))
-         (complete-p nil))
+  (let ((transport  nil)
+        (complete-p nil))
     (unwind-protect
-         (progn
-          (dolist (function (list #'lsp--reader-loop #'lsp--stderr-loop
-                                 #'lsp-transport--writer-loop #'lsp-transport--callback-loop))
-             (let ((function function))
-               (push (make-thread (lambda () (funcall function transport)) :name "LSP transport")
-                     (lsp-transport-threads transport))))
-          (setf complete-p t)
-          transport)
-      (unless complete-p (lsp-transport-close transport)))))
+         (sb-sys:without-interrupts
+           (setf transport (lsp-transport--launch :command command :arguments arguments :directory directory
+                                                  :request-handler request-handler :notification-handler notification-handler))
+           (lsp-transport--start-workers transport)
+           (setf complete-p t)
+           transport)
+      (when (and transport (not complete-p))
+        (lsp-transport-close transport)))))
 
 (-> lsp-transport-request (lsp-transport string t) t)
 (defun lsp-transport-request (transport method params)
