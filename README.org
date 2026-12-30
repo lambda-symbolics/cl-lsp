@@ -76,6 +76,13 @@ closed, byte-bounded grammar with no evaluation:
             :settings "{\"clangd\": {}}")))
 #+end_src
 
+To use a different language identifier for an extension, put the two in a list:
+
+#+begin_src lisp
+:extensions (".ts" (".tsx" "typescriptreact") (".js" "javascript"))
+:language-id "typescript"
+#+end_src
+
 =:initialization-options= and =:settings= are JSON object text, =:disabled-p=
 excludes a server from selection, and every bound is an exported
 =*lsp-configuration-*= variable. Malformed files signal

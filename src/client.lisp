@@ -472,7 +472,7 @@ Signal LSP-CANCELLED if MANAGER is retired or close invalidates this acquisition
          transport "textDocument/didOpen"
          (json-object "textDocument"
                       (json-object "uri" uri "languageId"
-                                   (lsp-server-configuration-language-id (lsp-client-configuration client))
+                                   (lsp-configuration--language-id (lsp-client-configuration client) path)
                                    "version" (lsp-document-version document) "text" text))))
       (when (and changed-p (plusp kind))
         (let ((change (json-object "text" text)))

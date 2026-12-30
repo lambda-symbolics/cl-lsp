@@ -35,6 +35,16 @@
                             (null (lsp-server-configuration-initialization-options text))
                             (zerop (hash-table-count (lsp-server-configuration-settings text))))
                        "optional fields take their defaults"))
+      (tests--write-text pathname "(:version 1 :servers
+  ((:name \"ts\" :command \"ts-ls\" :extensions (\".ts\" (\".tsx\" \"typescriptreact\"))
+    :language-id \"typescript\")))")
+      (let ((server (first (lsp-read-configurations pathname))))
+        (tests--assert (equal (mapcar (lambda (name)
+                                        (lsp-configuration--language-id
+                                         server (merge-pathnames name root)))
+                                      '("a.ts" "a.tsx"))
+                              '("typescript" "typescriptreact"))
+                       "an extension can have its own language identifier"))
       (loop for (source field) in
             '(("(:version 2 :servers nil)" :version)
               ("(:version 1)" :servers)

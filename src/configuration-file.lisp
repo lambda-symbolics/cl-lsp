@@ -139,6 +139,14 @@ for anything else."
        (every predicate value)
        t))
 
+(-> lsp-configuration--extension-p (t) boolean)
+(defun lsp-configuration--extension-p (value)
+  "Return true for a filename suffix or a (SUFFIX LANGUAGE-ID) list."
+  (or (lsp-configuration--string-p value)
+      (and (listp value)
+           (= (length value) 2)
+           (every #'lsp-configuration--string-p value))))
+
 (-> lsp-configuration--json-object (t pathname &key (:server-name string) (:field keyword))
     (option hash-table))
 (defun lsp-configuration--json-object (value pathname &key server-name field)
@@ -171,11 +179,13 @@ for anything else."
             do (unless (lsp-configuration--string-p value)
                  (fail (format nil "LSP ~S must be a bounded string." field) field)))
       (loop for (value field empty-p) in (list (list arguments :arguments t)
-                                               (list extensions :extensions nil)
                                                (list root-markers :root-markers nil))
             do (unless (lsp-configuration--list-p
                         value (lambda (item) (lsp-configuration--string-p item :empty-p empty-p)))
                  (fail (format nil "LSP ~S must be a bounded list of strings." field) field)))
+      (unless (lsp-configuration--list-p extensions #'lsp-configuration--extension-p)
+        (fail "LSP :EXTENSIONS must be a bounded list of suffixes or (SUFFIX LANGUAGE-ID) lists."
+              :extensions))
       (unless extensions
         (fail "LSP :EXTENSIONS must name at least one filename suffix." :extensions))
       (unless (every (lambda (marker)
